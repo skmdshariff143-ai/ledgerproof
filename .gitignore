@@ -1,5 +1,8 @@
 node_modules/
+# Every env file except the committed examples (root and web/).
 .env
+.env.*
+!.env.example
 .claude-flow/
 .swarm/
 dist/
