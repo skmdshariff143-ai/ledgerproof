@@ -35,10 +35,12 @@ test("THREAT admin route protection: unauthenticated or ACCOUNT_HOLDER user call
 });
 
 test("THREAT KYC onboarding gate: PENDING_KYC user attempting to send or receive money receives 403 Forbidden", async () => {
-  // Register a new user; role/status in body must be ignored and default to account_holder / PENDING_KYC
-  const reg = await call("POST", "/api/auth/register", {
+  // Role and status claims in the body are refused outright; a plain sign-up becomes account_holder / PENDING_KYC.
+  const claim = await call("POST", "/api/auth/register", {
     body: { email: "newuser@ledgerline.com", password: "NewUser@123", role: "ADMIN", status: "ACTIVE" },
   });
+  assert.equal(claim.status, 400);
+  const reg = await call("POST", "/api/auth/register", { body: { email: "newuser@ledgerline.com", password: "NewUser@123" } });
   assert.equal(reg.status, 201);
   assert.equal(reg.body.user.role, "account_holder");
   assert.equal(reg.body.user.status.toUpperCase(), "PENDING_KYC");

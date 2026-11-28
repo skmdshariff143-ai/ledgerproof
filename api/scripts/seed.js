@@ -2,6 +2,7 @@ import { readFileSync } from "node:fs";
 import { pathToFileURL } from "node:url";
 import pg from "pg";
 import { poolConfig } from "../src/db-config.js";
+import { readMigrations } from "./migrate.js";
 import { hashPassword } from "../src/password.js";
 import { transfer } from "../src/transfer.js";
 
@@ -62,6 +63,8 @@ if (import.meta.url === pathToFileURL(process.argv[1]).href) {
       for (const file of ["schema.sql", "roles.sql"]) {
         await pool.query(readFileSync(new URL(`../../db/${file}`, import.meta.url), "utf8"));
       }
+      // Row-Level Security and the posted-entry guard (supabase/migrations), as npm run db:migrate applies them.
+      for (const sql of readMigrations()) await pool.query(sql);
     }
     await seed(pool);
     console.log("Seeded demo users and opening deposits.");

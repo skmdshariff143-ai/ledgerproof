@@ -49,8 +49,9 @@ export async function consumeRateLimit(pool, bucketKey, { maxPoints = 300, windo
       backend: "postgres",
     };
   } catch (err) {
-    // Cleanly fall back to L1 memory if `rate_limit_buckets` is not yet migrated on an older schema.
-    if (err.code === "42P01" || err.code === "42501") {
+    // Fall back to L1 memory only when `rate_limit_buckets` does not exist yet (an older schema). A permission
+    // or row-level security error (42501) is a misconfiguration and must not quietly weaken the limit.
+    if (err.code === "42P01") {
       return { ...consumeMemoryBucket(bucketKey, maxPoints, windowSeconds), backend: "memory" };
     }
     throw err;

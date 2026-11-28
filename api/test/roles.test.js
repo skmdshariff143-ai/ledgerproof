@@ -98,6 +98,8 @@ test("the app role can still do exactly what the routes need, and the ledger tri
   const client = await app.connect();
   try {
     await client.query("BEGIN");
+    // As transfer() does: Row-Level Security needs to know which user this transaction acts for.
+    await client.query("SELECT set_config('app.user_id', $1, true)", [admin]);
     const tx = await client.query("INSERT INTO transactions (type, initiated_by) VALUES ('deposit', $1) RETURNING id", [admin]);
     await client.query(
       `INSERT INTO ledger_entries (transaction_id, account_id, direction, amount_paise)
@@ -143,6 +145,7 @@ test("THREAT temp table shadow: a temp table named ledger_entries cannot hide an
   try {
     await client.query("BEGIN");
     await client.query("CREATE TEMP TABLE ledger_entries (transaction_id uuid, direction text, amount_paise bigint)");
+    await client.query("SELECT set_config('app.user_id', $1, true)", [admin]);
     const tx = await client.query("INSERT INTO transactions (type, initiated_by) VALUES ('deposit', $1) RETURNING id", [admin]);
     await client.query(
       "INSERT INTO public.ledger_entries (transaction_id, account_id, direction, amount_paise) VALUES ($1, $2, 'credit', 999999)",

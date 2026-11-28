@@ -4,6 +4,7 @@ import { randomBytes } from "node:crypto";
 import { readFileSync } from "node:fs";
 import pg from "pg";
 import { createApp } from "../src/create-app.js";
+import { readMigrations } from "../scripts/migrate.js";
 import { seed } from "../scripts/seed.js";
 
 export const testDatabaseUrl = process.env.TEST_DATABASE_URL;
@@ -37,6 +38,7 @@ export async function resetDatabase(admin) {
   await admin.query("DROP SCHEMA public CASCADE; CREATE SCHEMA public;");
   await admin.query(schemaSql);
   await admin.query(rolesSql);
+  for (const sql of readMigrations()) await admin.query(sql);
   await admin.query(`ALTER ROLE ledgerproof_app WITH LOGIN PASSWORD '${APP_ROLE_PASSWORD}'`);
 }
 

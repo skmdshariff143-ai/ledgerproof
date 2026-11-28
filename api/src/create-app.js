@@ -1,3 +1,4 @@
+import { createHash, timingSafeEqual } from "node:crypto";
 import cors from "cors";
 import express from "express";
 import { audit, verifyAuditChain } from "./audit.js";
@@ -6,6 +7,7 @@ import { inTransaction } from "./db.js";
 import { fail, HTTP_STATUS, isUuid } from "./errors.js";
 import { hashPassword } from "./password.js";
 import { checkRateLimiterHealth, rateLimitMiddleware } from "./rate-limit.js";
+import { parseBody, schemas } from "./schemas.js";
 import { transfer, validateAmountAndKey } from "./transfer.js";
 
 const ALL_ROLES = ["admin", "account_holder", "auditor"];
@@ -25,6 +27,21 @@ async function accountIdByNumber(pool, number) {
   return rows[0].id;
 }
 
+// Compares two secrets in constant time. Hashing first gives both sides the same length.
+function sameSecret(provided, expected) {
+  const digest = (value) => createHash("sha256").update(String(value)).digest();
+  return timingSafeEqual(digest(provided), digest(expected));
+}
+
+// Sent on every response. The API only returns JSON, so its CSP allows nothing to load or frame it.
+const SECURITY_HEADERS = {
+  "Strict-Transport-Security": "max-age=63072000; includeSubDomains",
+  "X-Content-Type-Options": "nosniff",
+  "X-Frame-Options": "DENY",
+  "Referrer-Policy": "strict-origin-when-cross-origin",
+  "Content-Security-Policy": "default-src 'none'; frame-ancestors 'none'; base-uri 'none'; form-action 'none'",
+};
+
 async function findAccount(db, id) {
   const { rows } = await db.query(`SELECT ${ACCOUNT_COLUMNS} FROM accounts WHERE id = $1`, [id]);
   return rows[0] ?? null;
@@ -37,11 +54,26 @@ export function createApp(pool, { jwtSecret, allowedOrigins = [], trustProxy = f
   const app = express();
   app.disable("x-powered-by");
   app.set("trust proxy", trustProxy);
+  app.use((req, res, next) => {
+    res.set(SECURITY_HEADERS);
+    next();
+  });
+  // Routes are matched on the raw path, and each protected route carries its own auth check, so an
+  // encoded path such as /api/%61ccounts matches no route and gets a 404, never an unchecked handler.
+  // Any path-based check here compares the decoded path, and a malformed encoding is refused outright.
+  app.use((req, res, next) => {
+    try {
+      req.decodedPath = decodeURIComponent(req.path);
+    } catch {
+      return res.status(400).json({ error: { code: "INVALID_INPUT", message: "malformed percent-encoding in the path" } });
+    }
+    next();
+  });
   app.use(cors({ origin: allowedOrigins, exposedHeaders: ["Idempotent-Replayed"] }));
   // `ready` rejects when startup checks fail (see role-check.js); every request then fails closed with a 500.
   // /ready answers for itself, so a failed startup check still gets its stable 503 shape.
   app.use(async (req, res, next) => {
-    if (req.path !== "/ready") await ready;
+    if (req.decodedPath.toLowerCase() !== "/ready") await ready;
     next();
   });
   app.use(express.json({ limit: "10kb" }));
@@ -88,11 +120,11 @@ export function createApp(pool, { jwtSecret, allowedOrigins = [], trustProxy = f
   const authRateLimit = rateLimitMiddleware(pool, { prefix: "auth", maxPoints: 120, windowSeconds: 60 });
 
   app.post("/api/auth/login", authRateLimit, async (req, res) => {
-    res.json({ token: await login(pool, jwtSecret, req.body ?? {}, req.ip) });
+    res.json({ token: await login(pool, jwtSecret, parseBody(schemas.login, req.body), req.ip) });
   });
 
   app.post("/api/auth/register", authRateLimit, async (req, res) => {
-    const result = await registerUser(pool, jwtSecret, req.body ?? {}, req.ip);
+    const result = await registerUser(pool, jwtSecret, parseBody(schemas.register, req.body), req.ip);
     res.status(201).json(result);
   });
 
@@ -107,15 +139,19 @@ export function createApp(pool, { jwtSecret, allowedOrigins = [], trustProxy = f
     res.json({ initialized: rows[0].admins > 0, adminCount: rows[0].admins });
   });
 
-  app.post("/api/system/bootstrap", async (req, res) => {
-    const body = req.body ?? {};
+  const bootstrapRateLimit = rateLimitMiddleware(pool, { prefix: "bootstrap", maxPoints: 5, windowSeconds: 60 });
+
+  app.post("/api/system/bootstrap", bootstrapRateLimit, async (req, res) => {
+    // The secret is checked before the body, so a caller without it always gets 403 and a denied audit row.
+    const raw = req.body ?? {};
     const expectedSecret = process.env.BOOTSTRAP_SECRET;
-    const providedSecret = req.get("X-Bootstrap-Secret") ?? body.bootstrapSecret ?? body.secret;
-    if (!expectedSecret || !providedSecret || providedSecret !== expectedSecret) {
+    const providedSecret = req.get("X-Bootstrap-Secret") ?? raw.bootstrapSecret ?? raw.secret;
+    if (!expectedSecret || typeof providedSecret !== "string" || !sameSecret(providedSecret, expectedSecret)) {
       await audit(pool, { actor: null, action: "ADMIN_BOOTSTRAP", ip: req.ip, details: { reason: "invalid_secret" }, outcome: "denied" })
         .catch(() => {});
       throw fail("FORBIDDEN", "valid bootstrap secret is required");
     }
+    const body = parseBody(schemas.bootstrap, raw);
     const email = (body.email ?? "admin@ledgerline.com").trim().toLowerCase();
     const password = body.password ?? "Admin@123";
     if (!/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email) || typeof password !== "string" || password.length < 8) {
@@ -196,11 +232,14 @@ export function createApp(pool, { jwtSecret, allowedOrigins = [], trustProxy = f
 
   // Every money route is audited and idempotent. A replay answers exactly like the first
   // call (201, same body); only the Idempotent-Replayed header and its own audit row differ.
-  function moneyRoute(path, roles, action, targetAccountOf, work) {
+  // The body is checked against `schema` inside audited(), so a malformed request is audited as a failure.
+  function moneyRoute(path, roles, action, schema, targetAccountOf, work) {
     route("post", path, roles, async (req, res) => {
       const body = req.body ?? {};
-      const target = `account:${targetAccountOf(body)}`;
-      const result = await audited(req, action, target, () => work(req, body));
+      // Only a well-formed id goes into the audit row, so a caller cannot write arbitrary text there.
+      const accountId = targetAccountOf(body);
+      const target = `account:${isUuid(accountId) ? accountId : "invalid"}`;
+      const result = await audited(req, action, target, () => work(req, parseBody(schema, body)));
       if (result.replayed) {
         // The payment already committed; a failing audit write must not turn that into a 500.
         await audit(pool, { actor: req.user, action, target, ip: req.ip, details: { transactionId: result.transactionId, replayed: true }, outcome: "success" })
@@ -211,7 +250,7 @@ export function createApp(pool, { jwtSecret, allowedOrigins = [], trustProxy = f
     });
   }
 
-  moneyRoute("/api/transactions/transfer", ["account_holder"], "transfer", (b) => b.fromAccountId, async (req, b) => {
+  moneyRoute("/api/transactions/transfer", ["account_holder"], "transfer", schemas.transfer, (b) => b.fromAccountId, async (req, b) => {
     await requireOwnAccount(req, b.fromAccountId, "transfer");
     if (b.toAccountNumber !== undefined && b.toAccountId !== undefined) {
       throw fail("INVALID_INPUT", "send toAccountId or toAccountNumber, not both");
@@ -229,12 +268,12 @@ export function createApp(pool, { jwtSecret, allowedOrigins = [], trustProxy = f
   });
 
   // Deposits are money entering the system, so only an admin can create them; the vault pays.
-  moneyRoute("/api/transactions/deposit", ["admin"], "deposit", (b) => b.toAccountId, async (req, b) => {
+  moneyRoute("/api/transactions/deposit", ["admin"], "deposit", schemas.deposit, (b) => b.toAccountId, async (req, b) => {
     requireUuid(b.toAccountId, "toAccountId");
     return moveMoney(req, await vaultId(), b.toAccountId, b.amountPaise);
   });
 
-  moneyRoute("/api/transactions/withdraw", ["account_holder"], "withdraw", (b) => b.fromAccountId, async (req, b) => {
+  moneyRoute("/api/transactions/withdraw", ["account_holder"], "withdraw", schemas.withdraw, (b) => b.fromAccountId, async (req, b) => {
     await requireOwnAccount(req, b.fromAccountId, "withdraw");
     return moveMoney(req, b.fromAccountId, await vaultId(), b.amountPaise);
   });
@@ -281,12 +320,14 @@ export function createApp(pool, { jwtSecret, allowedOrigins = [], trustProxy = f
   });
 
   route("post", "/api/accounts", ["admin"], async (req, res) => {
-    const { ownerId } = req.body ?? {};
-    const account = await audited(req, "create_account", `user:${ownerId}`, () => {
-      requireUuid(ownerId, "ownerId");
+    const ownerId = req.body?.ownerId;
+    const account = await audited(req, "create_account", `user:${isUuid(ownerId) ? ownerId : "invalid"}`, () => {
+      parseBody(schemas.createAccount, req.body);
       return inTransaction(pool, async (client) => {
-        const owner = await client.query("SELECT role FROM users WHERE id = $1", [ownerId]);
+        // An account opens active, so only an active holder may get one; otherwise this would skip KYC approval.
+        const owner = await client.query("SELECT role, lower(status) AS status FROM users WHERE id = $1", [ownerId]);
         if (owner.rows[0]?.role !== "account_holder") throw fail("INVALID_INPUT", "owner must be an account holder");
+        if (owner.rows[0].status !== "active") throw fail("KYC_PENDING", "owner is not active: approve the user instead");
         const { rows } = await client.query(
           `INSERT INTO accounts (account_type, owner_id) VALUES ('user_checking', $1) RETURNING ${ACCOUNT_COLUMNS}`,
           [ownerId],

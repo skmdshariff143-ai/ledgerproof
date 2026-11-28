@@ -7,7 +7,7 @@ import { appDatabaseUrl, requireTestDatabase, resetDatabase, testDatabaseUrl } f
 // `pool` is the owner connection (setup and assertions); `appPool` is the restricted role transfer() runs as.
 let pool;
 let appPool;
-let treasury, alice, bob, actor;
+let treasury, alice, bob, actor, aliceUser, bobUser;
 
 before(() => {
   requireTestDatabase();
@@ -26,7 +26,15 @@ beforeEach(async () => {
   alice = await userAccount("alice@test.local");
   bob = await userAccount("bob@test.local");
   actor = (await pool.query("INSERT INTO users (email, password_hash, role) VALUES ('admin@test.local', 'not-a-real-hash', 'admin') RETURNING id, role")).rows[0];
+  // Row-Level Security lets only an account's owner debit it, so holder-to-holder transfers act as the owner.
+  aliceUser = await ownerOf(alice);
+  bobUser = await ownerOf(bob);
 });
+
+async function ownerOf(accountId) {
+  const { rows } = await pool.query("SELECT u.id, u.role FROM users u JOIN accounts a ON a.owner_id = u.id WHERE a.id = $1", [accountId]);
+  return rows[0];
+}
 
 async function userAccount(email) {
   const user = await pool.query(
@@ -59,7 +67,7 @@ const fund = (to, amountPaise, key) =>
 
 test("a transfer moves money and writes balanced entries and an audit row", async () => {
   await fund(alice, 1000, "fund-1");
-  const r = await transfer(appPool, { actor, from: alice, to: bob, amountPaise: 400, idempotencyKey: "t-1" });
+  const r = await transfer(appPool, { actor: aliceUser, from: alice, to: bob, amountPaise: 400, idempotencyKey: "t-1" });
   assert.equal(r.replayed, false);
   assert.equal(await balance(alice), 600);
   assert.equal(await balance(bob), 400);
@@ -69,7 +77,7 @@ test("a transfer moves money and writes balanced entries and an audit row", asyn
 test("THREAT overdraft: spending more than the balance is rejected", async () => {
   await fund(alice, 1000, "fund-1");
   await assert.rejects(
-    transfer(appPool, { actor, from: alice, to: bob, amountPaise: 1001, idempotencyKey: "t-1" }),
+    transfer(appPool, { actor: aliceUser, from: alice, to: bob, amountPaise: 1001, idempotencyKey: "t-1" }),
     { code: "INSUFFICIENT_FUNDS" },
   );
   assert.equal(await balance(alice), 1000);
@@ -77,7 +85,7 @@ test("THREAT overdraft: spending more than the balance is rejected", async () =>
 
 test("THREAT bad input: non-integer, zero, negative, same-account and unknown-account transfers are rejected", async () => {
   await fund(alice, 1000, "fund-1");
-  const bad = (over) => transfer(appPool, { actor, from: alice, to: bob, amountPaise: 100, idempotencyKey: "k", ...over });
+  const bad = (over) => transfer(appPool, { actor: aliceUser, from: alice, to: bob, amountPaise: 100, idempotencyKey: "k", ...over });
   await assert.rejects(bad({ amountPaise: 1.5 }), { code: "INVALID_INPUT" });
   await assert.rejects(bad({ amountPaise: 0 }), { code: "INVALID_INPUT" });
   await assert.rejects(bad({ amountPaise: -100 }), { code: "INVALID_INPUT" });
@@ -89,7 +97,7 @@ test("THREAT bad input: non-integer, zero, negative, same-account and unknown-ac
 
 test("THREAT double payment: replaying the same request returns the same transaction and moves money once", async () => {
   await fund(alice, 1000, "fund-1");
-  const req = { actor, from: alice, to: bob, amountPaise: 400, idempotencyKey: "t-1" };
+  const req = { actor: aliceUser, from: alice, to: bob, amountPaise: 400, idempotencyKey: "t-1" };
   const first = await transfer(appPool, req);
   const second = await transfer(appPool, req);
   assert.equal(second.replayed, true);
@@ -99,7 +107,7 @@ test("THREAT double payment: replaying the same request returns the same transac
 
 test("THREAT key reuse: the same key with a different amount is rejected", async () => {
   await fund(alice, 1000, "fund-1");
-  const base = { actor, from: alice, to: bob, idempotencyKey: "t-1" };
+  const base = { actor: aliceUser, from: alice, to: bob, idempotencyKey: "t-1" };
   await transfer(appPool, { ...base, amountPaise: 400 });
   await assert.rejects(transfer(appPool, { ...base, amountPaise: 500 }), { code: "IDEMPOTENCY_CONFLICT" });
   assert.equal(await balance(bob), 400);
@@ -107,7 +115,7 @@ test("THREAT key reuse: the same key with a different amount is rejected", async
 
 test("THREAT concurrent double payment: 10 parallel requests with one key create one transaction", async () => {
   await fund(alice, 1000, "fund-1");
-  const req = { actor, from: alice, to: bob, amountPaise: 400, idempotencyKey: "t-1" };
+  const req = { actor: aliceUser, from: alice, to: bob, amountPaise: 400, idempotencyKey: "t-1" };
   const results = await Promise.all(Array.from({ length: 10 }, () => transfer(appPool, req)));
   assert.equal(new Set(results.map((r) => r.transactionId)).size, 1);
   assert.equal(results.filter((r) => !r.replayed).length, 1);
@@ -119,7 +127,7 @@ test("THREAT concurrent overdraft: 5 parallel spends of 300 from a 1000 balance 
   await fund(alice, 1000, "fund-1");
   const results = await Promise.allSettled(
     Array.from({ length: 5 }, (_, i) =>
-      transfer(appPool, { actor, from: alice, to: bob, amountPaise: 300, idempotencyKey: `t-${i}` }),
+      transfer(appPool, { actor: aliceUser, from: alice, to: bob, amountPaise: 300, idempotencyKey: `t-${i}` }),
     ),
   );
   assert.equal(results.filter((r) => r.status === "fulfilled").length, 3);
@@ -133,8 +141,8 @@ test("opposite-direction parallel transfers do not deadlock", async () => {
   await fund(bob, 1000, "fund-b");
   const jobs = [];
   for (let i = 0; i < 10; i++) {
-    jobs.push(transfer(appPool, { actor, from: alice, to: bob, amountPaise: 10, idempotencyKey: `ab-${i}` }));
-    jobs.push(transfer(appPool, { actor, from: bob, to: alice, amountPaise: 10, idempotencyKey: `ba-${i}` }));
+    jobs.push(transfer(appPool, { actor: aliceUser, from: alice, to: bob, amountPaise: 10, idempotencyKey: `ab-${i}` }));
+    jobs.push(transfer(appPool, { actor: bobUser, from: bob, to: alice, amountPaise: 10, idempotencyKey: `ba-${i}` }));
   }
   await Promise.all(jobs);
   assert.equal((await balance(alice)) + (await balance(bob)), 2000);
@@ -142,7 +150,7 @@ test("opposite-direction parallel transfers do not deadlock", async () => {
 
 test("THREAT retry race: parallel same-key requests on an exactly-sufficient balance all succeed or replay", async () => {
   await fund(alice, 100, "fund-1");
-  const req = { actor, from: alice, to: bob, amountPaise: 100, idempotencyKey: "t-1" };
+  const req = { actor: aliceUser, from: alice, to: bob, amountPaise: 100, idempotencyKey: "t-1" };
   const results = await Promise.all(Array.from({ length: 10 }, () => transfer(appPool, req)));
   assert.equal(new Set(results.map((r) => r.transactionId)).size, 1);
   assert.equal(await balance(bob), 100);
@@ -155,7 +163,7 @@ test("THREAT isolation: overdraft is still blocked when the database default is 
     await fund(alice, 1000, "fund-1");
     const results = await Promise.allSettled(
       Array.from({ length: 5 }, (_, i) =>
-        transfer(rr, { actor, from: alice, to: bob, amountPaise: 300, idempotencyKey: `t-${i}` }),
+        transfer(rr, { actor: aliceUser, from: alice, to: bob, amountPaise: 300, idempotencyKey: `t-${i}` }),
       ),
     );
     assert.equal(results.filter((r) => r.status === "fulfilled").length, 3);
@@ -167,7 +175,7 @@ test("THREAT isolation: overdraft is still blocked when the database default is 
 
 test("THREAT malformed ids: bad UUIDs and case variants are rejected without leaking database errors", async () => {
   await fund(alice, 1000, "fund-1");
-  const base = { actor, from: alice, to: bob, amountPaise: 100, idempotencyKey: "k" };
+  const base = { actor: aliceUser, from: alice, to: bob, amountPaise: 100, idempotencyKey: "k" };
   await assert.rejects(transfer(appPool, { ...base, to: "not-a-uuid" }), { code: "INVALID_INPUT" });
   await assert.rejects(transfer(appPool, { ...base, to: alice.toUpperCase() }), { code: "INVALID_INPUT" });
   await assert.rejects(transfer(appPool, { ...base, idempotencyKey: "x".repeat(201) }), { code: "INVALID_INPUT" });
@@ -187,8 +195,8 @@ test("THREAT frozen account: a frozen account can neither send nor receive", asy
 
 test("transaction type is derived from the locked accounts, and balance_paise matches the ledger", async () => {
   await fund(alice, 1000, "fund-1");
-  await transfer(appPool, { actor, from: alice, to: bob, amountPaise: 300, idempotencyKey: "t-1" });
-  await transfer(appPool, { actor, from: bob, to: treasury, amountPaise: 100, idempotencyKey: "t-2" });
+  await transfer(appPool, { actor: aliceUser, from: alice, to: bob, amountPaise: 300, idempotencyKey: "t-1" });
+  await transfer(appPool, { actor: bobUser, from: bob, to: treasury, amountPaise: 100, idempotencyKey: "t-2" });
   const types = await pool.query("SELECT type FROM transactions");
   assert.deepEqual(types.rows.map((r) => r.type).sort(), ["deposit", "transfer", "withdrawal"]);
   const cached = await pool.query("SELECT id, balance_paise::int AS b FROM accounts");
@@ -228,7 +236,7 @@ test("THREAT lock order: a transfer locks the lower account id first, so it neve
   try {
     await holder.query("BEGIN");
     await holder.query("SELECT 1 FROM accounts WHERE id = $1 FOR NO KEY UPDATE", [LOW]);
-    pending = transfer(appPool, { actor, from: HIGH, to: LOW, amountPaise: 100, idempotencyKey: "lock-order" });
+    pending = transfer(appPool, { actor: await ownerOf(HIGH), from: HIGH, to: LOW, amountPaise: 100, idempotencyKey: "lock-order" });
     pending.catch(() => {}); // side handler: a fast failure must not surface as an unhandled rejection; it is awaited below
     await waitForLockWait();
     // The transfer is now blocked on the lower id. The higher id must still be free.
