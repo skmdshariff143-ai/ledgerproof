@@ -107,3 +107,26 @@ test("THREAT error leaks: database and validation errors return no SQL, stack or
   assert.ok(res.status >= 400 && res.status < 500, `got ${res.status}`);
   assert.doesNotMatch(text, /select|insert|relation|violat|stack|at \w+ \(|pg_|postgres/i);
 });
+
+test("THREAT bootstrap probing: without the secret, even a malformed body gets 403 and a denied audit row", async () => {
+  process.env.BOOTSTRAP_SECRET = "test-bootstrap-secret-2026";
+  try {
+    const res = await call("POST", "/api/system/bootstrap", { body: { bootstrapSecret: "wrong", extra: "x".repeat(300) } });
+    assert.equal(res.status, 403);
+    const { rows } = await pool.query("SELECT count(*)::int AS n FROM audit_log WHERE action = 'ADMIN_BOOTSTRAP' AND outcome = 'denied'");
+    assert.equal(rows[0].n, 1);
+  } finally {
+    delete process.env.BOOTSTRAP_SECRET;
+  }
+});
+
+test("THREAT KYC bypass through account creation: an admin cannot open an active account for a pending user", async () => {
+  const reg = await call("POST", "/api/auth/register", { body: { email: "pending.person@example.com", password: "Pending@123" } });
+  assert.equal(reg.status, 201);
+  const admin = await tokenFor("admin");
+  const res = await call("POST", "/api/accounts", { token: admin, body: { ownerId: reg.body.user.id } });
+  assert.equal(res.status, 403);
+  assert.equal(res.body.error.code, "KYC_PENDING");
+  const { rows } = await pool.query("SELECT count(*)::int AS n FROM accounts WHERE owner_id = $1 AND lower(status) = 'active'", [reg.body.user.id]);
+  assert.equal(rows[0].n, 0);
+});

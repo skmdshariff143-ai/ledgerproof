@@ -3,6 +3,9 @@ node_modules/
 .env
 .env.*
 !.env.example
+.envrc
+*.pem
+*.key
 .claude-flow/
 .swarm/
 dist/

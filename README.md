@@ -93,7 +93,7 @@ The API listens on `http://localhost:3000` and the web app on `http://localhost:
 
 ## Deploy (Vercel + Supabase)
 
-1. **Database (`db/schema.sql` & `db/roles.sql`).** Create a Supabase project. Using the Direct connection (`DIRECT_URL` on port `5432` as `postgres`), run `npm run db:migrate` (or execute `db/schema.sql` followed by `db/roles.sql`) and set a password for the restricted app role:
+1. **Database (`db/schema.sql` & `db/roles.sql`).** Create a Supabase project. Using the Direct connection (`DIRECT_URL` on port `5432` as `postgres`), run `npm run db:migrate` (it applies `db/schema.sql`, `db/roles.sql` and `supabase/migrations/*.sql`; running the two `db/` files by hand would skip Row-Level Security) and set a password for the restricted app role:
    ```sql
    ALTER ROLE ledgerproof_app WITH LOGIN PASSWORD '<strong-random-password>';
    ```
@@ -172,7 +172,7 @@ npm audit --audit-level=high; npm --prefix api audit --audit-level=high; npm --p
 git ls-files | grep -E '(^|/)\.env($|\.)'       # must print only .env.example files
 ```
 
-The project is JavaScript, so there is no `tsc --noEmit` step. The security tests to read first are `api/test/hardening.test.js` (strict Zod bodies, invalid amounts, idempotency, unauthorized access, encoded paths, security headers, error leaks), `api/test/rls.test.js` (Row-Level Security and posted-entry immutability from `supabase/migrations/`) and `web/src/headers.test.js` (the web app's CSP and headers). The migration runs with `npm run db:migrate`; it has not yet been applied to the live database.
+The project is JavaScript, so there is no `tsc --noEmit` step. The security tests to read first are `api/test/hardening.test.js` (strict Zod bodies, invalid amounts, idempotency, unauthorized access, encoded paths, security headers, error leaks), `api/test/rls.test.js` (Row-Level Security and posted-entry immutability from `supabase/migrations/`) and `web/src/headers.test.js` (the web app's CSP and headers). The migration runs with `npm run db:migrate`; it has not yet been applied to the live database. Deploy the API from this branch first, then migrate: an older API does not set `app.user_id`, so Row-Level Security would refuse its money writes.
 
 ## How AI Was Used
 

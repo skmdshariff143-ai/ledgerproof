@@ -108,3 +108,26 @@ test("THREAT posted entries: a committed transaction cannot be changed, deleted 
     /already posted/,
   );
 });
+
+test("THREAT posted entries: money rows written inside a savepoint are refused, so the guard fails closed", async () => {
+  const admin = await userId("admin@ledgerline.com");
+  const alice = (await accountOf("alice@ledgerline.com")).id;
+  const vault = await vaultId();
+  const client = await pool.connect();
+  try {
+    await client.query("BEGIN");
+    await client.query("SAVEPOINT s");
+    const tx = await client.query("INSERT INTO transactions (type, initiated_by) VALUES ('deposit', $1) RETURNING id", [admin]);
+    await assert.rejects(
+      client.query(
+        `INSERT INTO ledger_entries (transaction_id, account_id, direction, amount_paise)
+         VALUES ($1, $2, 'debit', 1), ($1, $3, 'credit', 1)`,
+        [tx.rows[0].id, vault, alice],
+      ),
+      /already posted/,
+    );
+  } finally {
+    await client.query("ROLLBACK");
+    client.release();
+  }
+});

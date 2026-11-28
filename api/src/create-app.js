@@ -139,15 +139,19 @@ export function createApp(pool, { jwtSecret, allowedOrigins = [], trustProxy = f
     res.json({ initialized: rows[0].admins > 0, adminCount: rows[0].admins });
   });
 
-  app.post("/api/system/bootstrap", async (req, res) => {
-    const body = parseBody(schemas.bootstrap, req.body);
+  const bootstrapRateLimit = rateLimitMiddleware(pool, { prefix: "bootstrap", maxPoints: 5, windowSeconds: 60 });
+
+  app.post("/api/system/bootstrap", bootstrapRateLimit, async (req, res) => {
+    // The secret is checked before the body, so a caller without it always gets 403 and a denied audit row.
+    const raw = req.body ?? {};
     const expectedSecret = process.env.BOOTSTRAP_SECRET;
-    const providedSecret = req.get("X-Bootstrap-Secret") ?? body.bootstrapSecret ?? body.secret;
-    if (!expectedSecret || !providedSecret || !sameSecret(providedSecret, expectedSecret)) {
+    const providedSecret = req.get("X-Bootstrap-Secret") ?? raw.bootstrapSecret ?? raw.secret;
+    if (!expectedSecret || typeof providedSecret !== "string" || !sameSecret(providedSecret, expectedSecret)) {
       await audit(pool, { actor: null, action: "ADMIN_BOOTSTRAP", ip: req.ip, details: { reason: "invalid_secret" }, outcome: "denied" })
         .catch(() => {});
       throw fail("FORBIDDEN", "valid bootstrap secret is required");
     }
+    const body = parseBody(schemas.bootstrap, raw);
     const email = (body.email ?? "admin@ledgerline.com").trim().toLowerCase();
     const password = body.password ?? "Admin@123";
     if (!/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email) || typeof password !== "string" || password.length < 8) {
@@ -232,7 +236,9 @@ export function createApp(pool, { jwtSecret, allowedOrigins = [], trustProxy = f
   function moneyRoute(path, roles, action, schema, targetAccountOf, work) {
     route("post", path, roles, async (req, res) => {
       const body = req.body ?? {};
-      const target = `account:${targetAccountOf(body)}`;
+      // Only a well-formed id goes into the audit row, so a caller cannot write arbitrary text there.
+      const accountId = targetAccountOf(body);
+      const target = `account:${isUuid(accountId) ? accountId : "invalid"}`;
       const result = await audited(req, action, target, () => work(req, parseBody(schema, body)));
       if (result.replayed) {
         // The payment already committed; a failing audit write must not turn that into a 500.
@@ -315,11 +321,13 @@ export function createApp(pool, { jwtSecret, allowedOrigins = [], trustProxy = f
 
   route("post", "/api/accounts", ["admin"], async (req, res) => {
     const ownerId = req.body?.ownerId;
-    const account = await audited(req, "create_account", `user:${ownerId}`, () => {
+    const account = await audited(req, "create_account", `user:${isUuid(ownerId) ? ownerId : "invalid"}`, () => {
       parseBody(schemas.createAccount, req.body);
       return inTransaction(pool, async (client) => {
-        const owner = await client.query("SELECT role FROM users WHERE id = $1", [ownerId]);
+        // An account opens active, so only an active holder may get one; otherwise this would skip KYC approval.
+        const owner = await client.query("SELECT role, lower(status) AS status FROM users WHERE id = $1", [ownerId]);
         if (owner.rows[0]?.role !== "account_holder") throw fail("INVALID_INPUT", "owner must be an account holder");
+        if (owner.rows[0].status !== "active") throw fail("KYC_PENDING", "owner is not active: approve the user instead");
         const { rows } = await client.query(
           `INSERT INTO accounts (account_type, owner_id) VALUES ('user_checking', $1) RETURNING ${ACCOUNT_COLUMNS}`,
           [ownerId],

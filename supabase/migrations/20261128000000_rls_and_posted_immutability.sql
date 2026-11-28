@@ -4,8 +4,9 @@
 -- The auth model is not Supabase Auth: the API verifies its own JWT and connects as one restricted
 -- role, ledgerproof_app. So the policies below key on that role and on a per-transaction setting,
 -- app.user_id, which the API sets with set_config(..., true) before it writes money rows.
--- Every other role (anon, authenticated, service_role, PUBLIC) gets no policy, so even if a grant
--- were reopened by mistake, RLS still returns no rows and refuses every write.
+-- Every other role (anon, authenticated, PUBLIC) gets no policy, so even if a grant were reopened by
+-- mistake, RLS still returns no rows and refuses every write. Supabase's service_role has BYPASSRLS,
+-- so RLS does not stop it: only the REVOKEs in db/roles.sql do.
 -- The schema owner is not subject to these policies (no FORCE): it runs migrations, the seed and the
 -- SECURITY DEFINER ledger triggers.
 
@@ -98,6 +99,8 @@ CREATE POLICY app_write ON rate_limit_buckets FOR ALL TO ledgerproof_app USING (
 -- adding rows to a transaction committed earlier (a balanced debit/credit pair would otherwise
 -- pass the balance check and change a posted transaction). A row is "new" only when the current
 -- database transaction created it (its xmin), so the check cannot be fooled by clocks.
+-- Inside a SAVEPOINT or a plpgsql EXCEPTION block the row's xmin is the sub-transaction id, so money
+-- rows must not be written there: they would be refused as already posted.
 CREATE OR REPLACE FUNCTION reject_posted_transaction_change() RETURNS trigger LANGUAGE plpgsql
   SET search_path = public, pg_temp AS $$
 BEGIN

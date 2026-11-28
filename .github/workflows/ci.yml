@@ -1,7 +1,9 @@
 name: CI
 
+# Pushes to main, and every pull request (so a PR branch is not tested twice).
 on:
   push:
+    branches: [main]
   pull_request:
 
 permissions:
