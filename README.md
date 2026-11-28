@@ -158,6 +158,22 @@ cd web && npm test && npm run build
 | `api/test/threats.test.js` | Verifies every threat in `THREATS.md` maps to a real test and every `THREAT` test is documented |
 | `web/src/money.test.js` | 32 unit tests proving float-free rupee-to-paise parsing and formatting |
 
+## Security & Verification
+
+Start the disposable test database first (the tests wipe it): `docker compose up -d`. CI (`.github/workflows/ci.yml`) runs the same steps on every push and pull request.
+
+```bash
+npm ci --ignore-scripts && npm --prefix api ci && npm --prefix web ci   # install
+npm run lint                                    # ESLint, API and web
+npm run check                                   # node --check on the API entry, vite build for the web app
+npm --prefix api test                           # API tests against TEST_DATABASE_URL
+npm --prefix web test                           # web unit tests
+npm audit --audit-level=high; npm --prefix api audit --audit-level=high; npm --prefix web audit --audit-level=high
+git ls-files | grep -E '(^|/)\.env($|\.)'       # must print only .env.example files
+```
+
+The project is JavaScript, so there is no `tsc --noEmit` step. The security tests to read first are `api/test/hardening.test.js` (strict Zod bodies, invalid amounts, idempotency, unauthorized access, encoded paths, security headers, error leaks), `api/test/rls.test.js` (Row-Level Security and posted-entry immutability from `supabase/migrations/`) and `web/src/headers.test.js` (the web app's CSP and headers). The migration runs with `npm run db:migrate`; it has not yet been applied to the live database.
+
 ## How AI Was Used
 
 This project was built with Claude Code and Antigravity working under the rules in `CLAUDE.md` and `AGENTS.md`. A separate security-review agent audited diffs touching money, authorization, idempotency, and SQL. I read, ran, verified, and own every line of code. [PROMPTS.md](PROMPTS.md) and [SNOVASYS_SUBMISSION.md](SNOVASYS_SUBMISSION.md) document the specific mistakes the AI made, how they were caught in logs and tests, and how each was fixed.

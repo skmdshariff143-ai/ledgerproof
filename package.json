@@ -13,6 +13,13 @@
     "db:seed": "npm --prefix api run db:seed",
     "seed": "npm --prefix api run seed",
     "verify:live": "npm --prefix api run verify:live",
-    "attack": "npm --prefix api run attack"
+    "attack": "npm --prefix api run attack",
+    "lint": "eslint .",
+    "check": "npm --prefix api run build && npm --prefix web run build"
+  },
+  "devDependencies": {
+    "@eslint/js": "^9.39.5",
+    "eslint": "^9.39.5",
+    "globals": "^16.5.0"
   }
 }
