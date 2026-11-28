@@ -129,6 +129,8 @@ export async function transfer(pool, request) {
     if (earlier) return earlier;
     await client.query("BEGIN ISOLATION LEVEL READ COMMITTED");
     try {
+      // Row-Level Security lets this transaction write money rows only for this user (see supabase/migrations).
+      await client.query("SELECT set_config('app.user_id', $1, true)", [request.actor.id]);
       const result = await post(client, request, requestHash);
       await client.query("COMMIT");
       return result;

@@ -1,7 +1,15 @@
-import { readFileSync } from "node:fs";
+import { readdirSync, readFileSync } from "node:fs";
 import { pathToFileURL } from "node:url";
 import pg from "pg";
 import { poolConfig } from "../src/db-config.js";
+
+// SQL files in supabase/migrations, in name order. They run after schema.sql and roles.sql on every
+// install and upgrade, so each one must be safe to run more than once.
+const MIGRATIONS_DIR = new URL("../../supabase/migrations/", import.meta.url);
+export function readMigrations() {
+  return readdirSync(MIGRATIONS_DIR).filter((name) => name.endsWith(".sql")).sort()
+    .map((name) => readFileSync(new URL(name, MIGRATIONS_DIR), "utf8"));
+}
 
 const UPGRADE_SQL = `
 -- Lock history and core tables so no concurrent writes can interleave with schema upgrade and hash backfill.
@@ -222,11 +230,13 @@ export async function migrate(pool) {
       for (const file of ["schema.sql", "roles.sql"]) {
         await client.query(readFileSync(new URL(`../../db/${file}`, import.meta.url), "utf8"));
       }
+      for (const sql of readMigrations()) await client.query(sql);
       await client.query("COMMIT");
       return { applied: true, upgraded: false };
     }
     await client.query(UPGRADE_SQL);
     await client.query(readFileSync(new URL("../../db/roles.sql", import.meta.url), "utf8"));
+    for (const sql of readMigrations()) await client.query(sql);
     await client.query("COMMIT");
     return { applied: false, upgraded: true };
   } catch (err) {
